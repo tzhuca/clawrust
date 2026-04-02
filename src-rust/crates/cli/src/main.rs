@@ -1,0 +1,2094 @@
+// claude-code CLI entry point
+//
+// This is the main binary for the Claude Code Rust port. It:
+// 1. Parses CLI arguments with clap (mirrors cli.tsx + main.tsx flags)
+// 2. Loads configuration from settings.json + env vars
+// 3. Builds system/user context (git status, CLAUDE.md)
+// 4. Runs in either:
+//    - Headless (--print / -p) mode: single query, output to stdout
+//    - Interactive REPL mode: full TUI with ratatui
+
+mod oauth_flow;
+
+use anyhow::Context;
+use cc_core::{
+    config::{Config, PermissionMode, Settings},
+    constants::{APP_VERSION, DEFAULT_MODEL},
+    context::ContextBuilder,
+    cost::CostTracker,
+    permissions::{AutoPermissionHandler, InteractivePermissionHandler},
+};
+use async_trait::async_trait;
+use cc_core::types::ToolDefinition;
+use cc_tools::{PermissionLevel, Tool, ToolContext, ToolResult};
+use clap::{ArgAction, Parser, ValueEnum};
+use parking_lot::Mutex as ParkingMutex;
+use std::{path::PathBuf, sync::Arc};
+use tracing::{debug, info, warn};
+use tracing_subscriber::EnvFilter;
+
+// ---------------------------------------------------------------------------
+// MCP tool wrapper: makes MCP server tools look like native cc-tools.
+// ---------------------------------------------------------------------------
+
+struct McpToolWrapper {
+    tool_def: ToolDefinition,
+    server_name: String,
+    manager: Arc<cc_mcp::McpManager>,
+}
+
+#[async_trait]
+impl Tool for McpToolWrapper {
+    fn name(&self) -> &str {
+        &self.tool_def.name
+    }
+
+    fn description(&self) -> &str {
+        &self.tool_def.description
+    }
+
+    fn permission_level(&self) -> PermissionLevel {
+        // MCP tools run external processes – treat as Execute.
+        PermissionLevel::Execute
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        self.tool_def.input_schema.clone()
+    }
+
+    async fn execute(&self, input: serde_json::Value, _ctx: &ToolContext) -> ToolResult {
+        // Strip the server-name prefix to get the bare tool name.
+        let prefix = format!("{}_", self.server_name);
+        let bare_name = self
+            .tool_def
+            .name
+            .strip_prefix(&prefix)
+            .unwrap_or(&self.tool_def.name);
+
+        let args = if input.is_null() { None } else { Some(input) };
+
+        match self.manager.call_tool(&self.tool_def.name, args).await {
+            Ok(result) => {
+                let text = cc_mcp::mcp_result_to_string(&result);
+                if result.is_error {
+                    ToolResult::error(text)
+                } else {
+                    ToolResult::success(text)
+                }
+            }
+            Err(e) => ToolResult::error(format!("MCP tool '{}' failed: {}", bare_name, e)),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI argument definition (matches TypeScript main.tsx flags)
+// ---------------------------------------------------------------------------
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "claude",
+    version = APP_VERSION,
+    about = "Claude Code - AI-powered coding assistant",
+    long_about = None,
+)]
+struct Cli {
+    /// Initial prompt to send (enables headless/print mode)
+    prompt: Option<String>,
+
+    /// Print mode: send prompt and exit (non-interactive)
+    #[arg(short = 'p', long = "print", action = ArgAction::SetTrue)]
+    print: bool,
+
+    /// Model to use
+    #[arg(short = 'm', long = "model", default_value = DEFAULT_MODEL)]
+    model: String,
+
+    /// Permission mode
+    #[arg(long = "permission-mode", value_enum, default_value_t = CliPermissionMode::Default)]
+    permission_mode: CliPermissionMode,
+
+    /// Resume a previous session by ID
+    #[arg(long = "resume")]
+    resume: Option<String>,
+
+    /// Maximum number of agentic turns
+    #[arg(long = "max-turns", default_value_t = 10)]
+    max_turns: u32,
+
+    /// Custom system prompt
+    #[arg(long = "system-prompt", short = 's')]
+    system_prompt: Option<String>,
+
+    /// Append to system prompt
+    #[arg(long = "append-system-prompt")]
+    append_system_prompt: Option<String>,
+
+    /// Disable CLAUDE.md memory files
+    #[arg(long = "no-claude-md", action = ArgAction::SetTrue)]
+    no_claude_md: bool,
+
+    /// Output format
+    #[arg(long = "output-format", value_enum, default_value_t = CliOutputFormat::Text)]
+    output_format: CliOutputFormat,
+
+    /// Enable verbose logging
+    #[arg(long = "verbose", short = 'v', action = ArgAction::SetTrue)]
+    verbose: bool,
+
+    /// API key (overrides ANTHROPIC_API_KEY env var)
+    #[arg(long = "api-key")]
+    api_key: Option<String>,
+
+    /// Maximum tokens per response
+    #[arg(long = "max-tokens")]
+    max_tokens: Option<u32>,
+
+    /// Working directory
+    #[arg(long = "cwd")]
+    cwd: Option<PathBuf>,
+
+    /// Bypass all permission checks (danger!)
+    #[arg(long = "dangerously-skip-permissions", action = ArgAction::SetTrue)]
+    dangerously_skip_permissions: bool,
+
+    /// Dump the system prompt to stdout and exit
+    #[arg(long = "dump-system-prompt", action = ArgAction::SetTrue, hide = true)]
+    dump_system_prompt: bool,
+
+    /// MCP config JSON string (inline server definitions)
+    #[arg(long = "mcp-config")]
+    mcp_config: Option<String>,
+
+    /// Disable auto-compaction
+    #[arg(long = "no-auto-compact", action = ArgAction::SetTrue)]
+    no_auto_compact: bool,
+
+    /// Grant Claude access to an additional directory (can be repeated)
+    #[arg(long = "add-dir", value_name = "DIR", action = ArgAction::Append)]
+    add_dir: Vec<PathBuf>,
+
+    /// Input format for --print mode (text or stream-json)
+    #[arg(long = "input-format", value_enum, default_value_t = CliInputFormat::Text)]
+    input_format: CliInputFormat,
+
+    /// Session ID to tag this headless run (for tracking in logs/hooks)
+    #[arg(long = "session-id")]
+    session_id_flag: Option<String>,
+
+    /// Prefill the first assistant turn with this text
+    #[arg(long = "prefill")]
+    prefill: Option<String>,
+
+    /// Effort level for extended thinking (low, medium, high, max)
+    #[arg(long = "effort", value_name = "LEVEL")]
+    effort: Option<String>,
+
+    /// Extended thinking budget in tokens (enables extended thinking)
+    #[arg(long = "thinking", value_name = "TOKENS")]
+    thinking: Option<u32>,
+
+    /// Continue the most recent conversation
+    #[arg(short = 'c', long = "continue", action = ArgAction::SetTrue)]
+    continue_session: bool,
+
+    /// Override system prompt from a file
+    #[arg(long = "system-prompt-file")]
+    system_prompt_file: Option<PathBuf>,
+
+    /// Tools to allow (comma-separated, default: all)
+    #[arg(long = "allowed-tools", value_name = "TOOLS")]
+    allowed_tools: Option<String>,
+
+    /// Tools to disallow (comma-separated)
+    #[arg(long = "disallowed-tools", value_name = "TOOLS")]
+    disallowed_tools: Option<String>,
+
+    /// Extra beta feature headers to send (comma-separated)
+    #[arg(long = "betas", value_name = "HEADERS")]
+    betas: Option<String>,
+
+    /// Disable all slash commands
+    #[arg(long = "disable-slash-commands", action = ArgAction::SetTrue)]
+    disable_slash_commands: bool,
+
+    /// Run in bare mode (no hooks, no plugins, no CLAUDE.md)
+    #[arg(long = "bare", action = ArgAction::SetTrue)]
+    bare: bool,
+
+    /// Billing workload tag
+    #[arg(long = "workload", value_name = "TAG")]
+    workload: Option<String>,
+
+    /// Maximum spend in USD before aborting the query loop
+    #[arg(long = "max-budget-usd", value_name = "USD")]
+    max_budget_usd: Option<f64>,
+
+    /// Fallback model to use if the primary model is overloaded or unavailable
+    #[arg(long = "fallback-model")]
+    fallback_model: Option<String>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliPermissionMode {
+    Default,
+    AcceptEdits,
+    BypassPermissions,
+    Plan,
+}
+
+impl From<CliPermissionMode> for PermissionMode {
+    fn from(m: CliPermissionMode) -> Self {
+        match m {
+            CliPermissionMode::Default => PermissionMode::Default,
+            CliPermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
+            CliPermissionMode::BypassPermissions => PermissionMode::BypassPermissions,
+            CliPermissionMode::Plan => PermissionMode::Plan,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliOutputFormat {
+    Text,
+    Json,
+    #[value(name = "stream-json")]
+    StreamJson,
+}
+
+impl From<CliOutputFormat> for cc_core::config::OutputFormat {
+    fn from(f: CliOutputFormat) -> Self {
+        match f {
+            CliOutputFormat::Text => cc_core::config::OutputFormat::Text,
+            CliOutputFormat::Json => cc_core::config::OutputFormat::Json,
+            CliOutputFormat::StreamJson => cc_core::config::OutputFormat::StreamJson,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum CliInputFormat {
+    /// Plain text prompt (default)
+    Text,
+    /// Newline-delimited JSON messages — each line is {"role":"user"|"assistant","content":"..."}
+    #[value(name = "stream-json")]
+    StreamJson,
+}
+
+fn resolve_bridge_config(
+    settings: &Settings,
+    auth_credential: &str,
+    use_bearer_auth: bool,
+    is_headless: bool,
+) -> Option<cc_bridge::BridgeConfig> {
+    if is_headless {
+        return None;
+    }
+
+    let mut bridge_config = cc_bridge::BridgeConfig::from_env();
+
+    if settings.remote_control_at_startup {
+        bridge_config.enabled = true;
+    }
+
+    if bridge_config.session_token.is_none() && use_bearer_auth && !auth_credential.is_empty() {
+        bridge_config.session_token = Some(auth_credential.to_string());
+    }
+
+    bridge_config.is_active().then_some(bridge_config)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    // Fast-path: handle --version before parsing everything
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("claude {}", APP_VERSION);
+        return Ok(());
+    }
+
+    // Fast-path: `claude auth <login|logout|status>` — mirrors TypeScript cli.tsx pattern
+    if raw_args.get(1).map(|s| s.as_str()) == Some("auth") {
+        return handle_auth_command(&raw_args[2..]).await;
+    }
+
+    // Fast-path: named commands (`claude agents`, `claude ide`, `claude branch`, …)
+    // Check before Cli::parse() so these names don't conflict with positional prompt arg.
+    if let Some(cmd_name) = raw_args.get(1).map(|s| s.as_str()) {
+        // Only intercept if it looks like a subcommand (no leading `-` or `/`)
+        if !cmd_name.starts_with('-') && !cmd_name.starts_with('/') {
+            if let Some(named_cmd) = cc_commands::named_commands::find_named_command(cmd_name) {
+                // Build a minimal CommandContext (named commands are pre-session)
+                let settings = Settings::load().await.unwrap_or_default();
+                let config = settings.config.clone();
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let cmd_ctx = cc_commands::CommandContext {
+                    config,
+                    cost_tracker: CostTracker::new(),
+                    messages: vec![],
+                    working_dir: cwd,
+                    session_id: "pre-session".to_string(),
+                    session_title: None,
+                    remote_session_url: None,
+                    mcp_manager: None,
+                };
+                // Collect remaining args after the command name
+                let rest: Vec<&str> = raw_args[2..].iter().map(|s| s.as_str()).collect();
+                let result = named_cmd.execute_named(&rest, &cmd_ctx);
+                match result {
+                    cc_commands::CommandResult::Message(msg)
+                    | cc_commands::CommandResult::UserMessage(msg) => {
+                        println!("{}", msg);
+                        std::process::exit(0);
+                    }
+                    cc_commands::CommandResult::Error(e) => {
+                        eprintln!("Error: {}", e);
+                        eprintln!("Usage: {}", named_cmd.usage());
+                        std::process::exit(1);
+                    }
+                    _ => {
+                        // For any other result variant, fall through to normal startup
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    let cli = Cli::parse();
+
+    // Setup logging
+    let log_level = if cli.verbose { "debug" } else { "warn" };
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(log_level)),
+        )
+        .with_target(false)
+        .without_time()
+        .init();
+
+    // Determine working directory
+    let cwd = cli
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    debug!(cwd = %cwd.display(), "Starting Claude Code");
+
+    // Load settings from disk
+    let settings = Settings::load().await.unwrap_or_default();
+
+    // Build effective config (CLI args override settings)
+    let mut config = settings.config.clone();
+    if let Some(ref key) = cli.api_key {
+        config.api_key = Some(key.clone());
+    }
+    config.model = Some(cli.model.clone());
+    if let Some(mt) = cli.max_tokens {
+        config.max_tokens = Some(mt);
+    }
+    config.verbose = cli.verbose;
+    config.output_format = cli.output_format.into();
+    config.disable_claude_mds = cli.no_claude_md;
+    if let Some(sp) = cli.system_prompt.clone() {
+        config.custom_system_prompt = Some(sp);
+    }
+    if let Some(asp) = cli.append_system_prompt.clone() {
+        config.append_system_prompt = Some(asp);
+    }
+    if cli.dangerously_skip_permissions {
+        // Mirror TS setup.ts: block bypass mode when running as root/sudo.
+        #[cfg(unix)]
+        if nix::unistd::Uid::effective().is_root() {
+            anyhow::bail!(
+                "--dangerously-skip-permissions cannot be used with root/sudo privileges for security reasons"
+            );
+        }
+        config.permission_mode = PermissionMode::BypassPermissions;
+    } else {
+        config.permission_mode = cli.permission_mode.into();
+    }
+    config.additional_dirs = cli.add_dir.clone();
+    if cli.no_auto_compact {
+        config.auto_compact = false;
+    }
+    config.project_dir = Some(cwd.clone());
+
+    // --dump-system-prompt fast path
+    if cli.dump_system_prompt {
+        let ctx = ContextBuilder::new(cwd.clone())
+            .disable_claude_mds(config.disable_claude_mds);
+        let sys = ctx.build_system_context().await;
+        let user = ctx.build_user_context().await;
+        println!("{}\n\n{}", sys, user);
+        return Ok(());
+    }
+
+    // Build context
+    let ctx_builder = ContextBuilder::new(cwd.clone())
+        .disable_claude_mds(config.disable_claude_mds);
+    let system_ctx = ctx_builder.build_system_context().await;
+    let user_ctx = ctx_builder.build_user_context().await;
+
+    // Build system prompt
+    let mut system_parts = vec![
+        include_str!("system_prompt.txt").to_string(),
+        system_ctx,
+        user_ctx,
+    ];
+    if let Some(ref custom) = config.custom_system_prompt {
+        // replace base system prompt
+        system_parts[0] = custom.clone();
+    }
+    if let Some(ref append) = config.append_system_prompt {
+        system_parts.push(append.clone());
+    }
+    let system_prompt = system_parts.join("\n\n");
+
+    // Determine mode early (needed for auth error handling and permission handler selection).
+    let is_headless = cli.print || cli.prompt.is_some();
+
+    // Initialize API client.
+    // Try config/env first; fall back to saved OAuth tokens; finally prompt for login.
+    let (api_key, use_bearer_auth) = match config.resolve_auth_async().await {
+        Some(auth) => auth,
+        None => {
+            // No credential found — run interactive OAuth login (non-headless) or error.
+            if is_headless {
+                anyhow::bail!(
+                    "No API key found. Set ANTHROPIC_API_KEY, use --api-key, or run `claude login`."
+                );
+            }
+            eprintln!("No authentication found. Starting login flow...");
+            let result = oauth_flow::run_oauth_login_flow(true)
+                .await
+                .context("Login failed")?;
+            println!("Login successful!");
+            (result.credential, result.use_bearer_auth)
+        }
+    };
+
+    let client_config = cc_api::client::ClientConfig {
+        api_key: api_key.clone(),
+        api_base: config.resolve_api_base(),
+        use_bearer_auth,
+        ..Default::default()
+    };
+    let client = Arc::new(
+        cc_api::AnthropicClient::new(client_config)
+            .context("Failed to create API client")?,
+    );
+
+    let bridge_config = resolve_bridge_config(&settings, &api_key, use_bearer_auth, is_headless);
+    if let Some(cfg) = bridge_config.as_ref() {
+        info!(
+            server_url = %cfg.server_url,
+            startup_enabled = settings.remote_control_at_startup,
+            "Remote control bridge configured for interactive startup"
+        );
+    }
+
+    // Build tools
+    // Interactive mode uses InteractivePermissionHandler which allows writes in Default mode
+    // (the user is watching the TUI so they can intervene). Headless/print mode uses
+    // AutoPermissionHandler which denies writes in Default mode for safety.
+    let permission_handler: Arc<dyn cc_core::PermissionHandler> = if is_headless {
+        Arc::new(AutoPermissionHandler {
+            mode: config.permission_mode.clone(),
+        })
+    } else {
+        Arc::new(InteractivePermissionHandler {
+            mode: config.permission_mode.clone(),
+        })
+    };
+    let cost_tracker = CostTracker::new();
+    // Use --session-id if provided, otherwise generate a fresh UUID.
+    let session_id = cli
+        .session_id_flag
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let file_history = Arc::new(ParkingMutex::new(
+        cc_core::file_history::FileHistory::new(),
+    ));
+    let current_turn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    // Initialize MCP servers first (needed for ToolContext.mcp_manager).
+    let mcp_manager_arc = connect_mcp_manager_arc(&config).await;
+
+    let tool_ctx = ToolContext {
+        working_dir: cwd.clone(),
+        permission_mode: config.permission_mode.clone(),
+        permission_handler: permission_handler.clone(),
+        cost_tracker: cost_tracker.clone(),
+        session_id: session_id.clone(),
+        file_history: file_history.clone(),
+        current_turn: current_turn.clone(),
+        non_interactive: cli.print || cli.prompt.is_some(),
+        mcp_manager: mcp_manager_arc.clone(),
+        config: config.clone(),
+    };
+
+    // Build the full tool list: built-ins from cc-tools plus AgentTool from cc-query
+    // (AgentTool lives in cc-query to avoid a circular cc-tools ↔ cc-query dependency).
+    // Wrap in Arc so the list can be shared by the main loop AND the cron scheduler.
+    let tools = build_tools_with_mcp(mcp_manager_arc.clone());
+
+    // Load plugins and register any plugin-provided MCP servers into the
+    // in-memory config (does not modify the settings file on disk).
+    let plugin_registry = cc_plugins::load_plugins(&cwd, &[]).await;
+    {
+        let plugin_cmd_count = plugin_registry.all_command_defs().len();
+        let plugin_hook_count = plugin_registry
+            .build_hook_registry()
+            .values()
+            .map(|v| v.len())
+            .sum::<usize>();
+        info!(
+            plugins = plugin_registry.enabled_count(),
+            commands = plugin_cmd_count,
+            hooks = plugin_hook_count,
+            "Plugins loaded"
+        );
+
+        // Register plugin MCP servers into the in-memory config so they are
+        // picked up by any subsequent MCP manager construction.
+        let existing_names: std::collections::HashSet<String> = config
+            .mcp_servers
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        for mcp_server in plugin_registry.all_mcp_servers() {
+            if !existing_names.contains(&mcp_server.name) {
+                config.mcp_servers.push(mcp_server);
+            }
+        }
+    }
+
+    // Build query config
+    let mut query_config = cc_query::QueryConfig::from_config(&config);
+    query_config.max_turns = cli.max_turns;
+    query_config.system_prompt = Some(system_prompt);
+    query_config.append_system_prompt = None;
+    query_config.working_directory = Some(cwd.display().to_string());
+    if let Some(tokens) = cli.thinking {
+        query_config.thinking_budget = Some(tokens);
+    }
+    if let Some(ref level_str) = cli.effort {
+        if let Some(level) = cc_core::effort::EffortLevel::from_str(level_str) {
+            query_config.effort_level = Some(level);
+        } else {
+            eprintln!("Warning: unknown effort level '{}' — expected low/medium/high/max", level_str);
+        }
+    }
+    if let Some(usd) = cli.max_budget_usd {
+        query_config.max_budget_usd = Some(usd);
+    }
+    if let Some(ref fb) = cli.fallback_model {
+        query_config.fallback_model = Some(fb.clone());
+    }
+
+    // Spawn the background cron scheduler (fires cron tasks at scheduled times).
+    // Cancelled automatically when the process exits since we use a shared token.
+    let cron_cancel = tokio_util::sync::CancellationToken::new();
+    cc_query::start_cron_scheduler(
+        client.clone(),
+        tools.clone(),
+        tool_ctx.clone(),
+        query_config.clone(),
+        cron_cancel.clone(),
+    );
+
+    // --print mode (headless)
+    let result = if is_headless {
+        run_headless(
+            &cli,
+            client,
+            tools,
+            tool_ctx,
+            query_config,
+            cost_tracker,
+        )
+        .await
+    } else {
+        run_interactive(
+            config,
+            settings,
+            client,
+            tools,
+            tool_ctx,
+            query_config,
+            cost_tracker,
+            cli.resume,
+            bridge_config,
+        )
+        .await
+    };
+
+    cron_cancel.cancel();
+    result
+}
+
+async fn connect_mcp_manager_arc(
+    config: &Config,
+) -> Option<Arc<cc_mcp::McpManager>> {
+    if config.mcp_servers.is_empty() {
+        return None;
+    }
+
+    info!(count = config.mcp_servers.len(), "Connecting to MCP servers");
+    let mcp_manager = cc_mcp::McpManager::connect_all(&config.mcp_servers).await;
+    Some(Arc::new(mcp_manager))
+}
+
+fn build_tools_with_mcp(
+    mcp_manager: Option<Arc<cc_mcp::McpManager>>,
+) -> Arc<Vec<Box<dyn cc_tools::Tool>>> {
+    let mut v: Vec<Box<dyn cc_tools::Tool>> = cc_tools::all_tools();
+    v.push(Box::new(cc_query::AgentTool));
+
+    if let Some(ref manager_arc) = mcp_manager {
+        for (server_name, tool_def) in manager_arc.all_tool_definitions() {
+            let wrapper = McpToolWrapper {
+                tool_def,
+                server_name,
+                manager: manager_arc.clone(),
+            };
+            v.push(Box::new(wrapper));
+        }
+        debug!(total_tools = v.len(), "MCP tools registered");
+    }
+
+    Arc::new(v)
+}
+
+// ---------------------------------------------------------------------------
+// Headless mode: read prompt from arg/stdin, run, print response
+// ---------------------------------------------------------------------------
+
+async fn run_headless(
+    cli: &Cli,
+    client: Arc<cc_api::AnthropicClient>,
+    tools: Arc<Vec<Box<dyn cc_tools::Tool>>>,
+    tool_ctx: ToolContext,
+    query_config: cc_query::QueryConfig,
+    cost_tracker: Arc<CostTracker>,
+) -> anyhow::Result<()> {
+    use cc_query::{QueryEvent, QueryOutcome};
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    // Build initial messages list from input.
+    // --input-format stream-json: stdin is newline-delimited JSON, each line is
+    //   {"role":"user"|"assistant","content":"..."} (mirrors TS --input-format stream-json).
+    // --input-format text (default): read prompt from positional arg or entire stdin as text.
+    let mut messages: Vec<cc_core::types::Message> = if cli.input_format == CliInputFormat::StreamJson {
+        use tokio::io::{self, AsyncBufReadExt, BufReader};
+        let stdin = io::stdin();
+        let mut reader = BufReader::new(stdin);
+        let mut line = String::new();
+        let mut parsed: Vec<cc_core::types::Message> = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<serde_json::Value>(trimmed) {
+                Ok(v) => {
+                    let role = v.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                    let content = v
+                        .get("content")
+                        .and_then(|c| c.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if role == "assistant" {
+                        parsed.push(cc_core::types::Message::assistant(content));
+                    } else {
+                        parsed.push(cc_core::types::Message::user(content));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Warning: skipping malformed JSON line: {} ({:?})", trimmed, e);
+                }
+            }
+        }
+        if parsed.is_empty() {
+            // Also check positional arg as fallback
+            if let Some(ref p) = cli.prompt {
+                parsed.push(cc_core::types::Message::user(p.clone()));
+            }
+        }
+        parsed
+    } else {
+        // Plain text mode
+        let prompt = if let Some(ref p) = cli.prompt {
+            p.clone()
+        } else {
+            use tokio::io::{self, AsyncReadExt};
+            let mut stdin = io::stdin();
+            let mut buf = String::new();
+            stdin.read_to_string(&mut buf).await?;
+            buf.trim().to_string()
+        };
+
+        if prompt.is_empty() {
+            eprintln!("Error: No prompt provided. Use --print <prompt> or pipe text to stdin.");
+            std::process::exit(1);
+        }
+
+        vec![cc_core::types::Message::user(prompt)]
+    };
+
+    // --prefill: inject a partial assistant turn before the query so the model
+    // continues from that text (mirrors TS --prefill flag).
+    if let Some(ref prefill_text) = cli.prefill {
+        messages.push(cc_core::types::Message::assistant(prefill_text.clone()));
+    }
+
+    if messages.is_empty() {
+        eprintln!("Error: No messages provided.");
+        std::process::exit(1);
+    }
+
+    let is_json_output = matches!(cli.output_format, CliOutputFormat::Json | CliOutputFormat::StreamJson);
+    let is_stream_json = matches!(cli.output_format, CliOutputFormat::StreamJson);
+
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<QueryEvent>();
+    let cancel = CancellationToken::new();
+    let client_clone = client.clone();
+    let tool_ctx_clone = tool_ctx.clone();
+    let qcfg = query_config.clone();
+    let tracker_clone = cost_tracker.clone();
+    let event_tx_clone = event_tx.clone();
+    let cancel_clone = cancel.clone();
+
+    let query_handle = tokio::spawn(async move {
+        cc_query::run_query_loop(
+            client_clone.as_ref(),
+            &mut messages,
+            tools.as_slice(),
+            &tool_ctx_clone,
+            &qcfg,
+            tracker_clone,
+            Some(event_tx_clone),
+            cancel_clone,
+            None,
+        )
+        .await
+    });
+
+    // Drop the original tx so the channel closes when the task drops its clone
+    drop(event_tx);
+
+    // Drain events and print streaming text
+    let mut full_text = String::new();
+
+    while let Some(event) = event_rx.recv().await {
+        match &event {
+            QueryEvent::Stream(cc_api::StreamEvent::ContentBlockDelta {
+                delta: cc_api::streaming::ContentDelta::TextDelta { text },
+                ..
+            }) => {
+                full_text.push_str(text);
+                if !is_json_output {
+                    print!("{}", text);
+                    use std::io::Write;
+                    std::io::stdout().flush().ok();
+                } else if is_stream_json {
+                    let chunk = serde_json::json!({ "type": "text_delta", "text": text });
+                    println!("{}", chunk);
+                }
+            }
+            QueryEvent::ToolStart { tool_name, .. } => {
+                if !is_json_output {
+                    eprintln!("\n[{}...]", tool_name);
+                } else {
+                    let ev = serde_json::json!({ "type": "tool_start", "tool": tool_name });
+                    println!("{}", ev);
+                }
+            }
+            QueryEvent::Error(msg) => {
+                if is_json_output {
+                    let ev = serde_json::json!({ "type": "error", "error": msg });
+                    eprintln!("{}", ev);
+                } else {
+                    eprintln!("\nError: {}", msg);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Wait for the query task to finish and get the final outcome
+    let outcome = query_handle.await.unwrap_or(QueryOutcome::Error(
+        cc_core::error::ClaudeError::Other("Query task panicked".to_string()),
+    ));
+
+    // Final output
+    match cli.output_format {
+        CliOutputFormat::Json => {
+            match outcome {
+                QueryOutcome::EndTurn { message, usage } => {
+                    let result_text = if full_text.is_empty() {
+                        message.get_all_text()
+                    } else {
+                        full_text
+                    };
+                    let out = serde_json::json!({
+                        "type": "result",
+                        "result": result_text,
+                        "usage": {
+                            "input_tokens": usage.input_tokens,
+                            "output_tokens": usage.output_tokens,
+                            "cache_creation_input_tokens": usage.cache_creation_input_tokens,
+                            "cache_read_input_tokens": usage.cache_read_input_tokens,
+                        },
+                        "cost_usd": cost_tracker.total_cost_usd(),
+                    });
+                    println!("{}", out);
+                }
+                QueryOutcome::Error(e) => {
+                    let out = serde_json::json!({ "type": "error", "error": e.to_string() });
+                    eprintln!("{}", out);
+                    std::process::exit(1);
+                }
+                _ => {}
+            }
+        }
+        CliOutputFormat::StreamJson => {
+            // Already streamed above; emit final result event
+            match outcome {
+                QueryOutcome::EndTurn { usage, .. } => {
+                    let out = serde_json::json!({
+                        "type": "result",
+                        "usage": {
+                            "input_tokens": usage.input_tokens,
+                            "output_tokens": usage.output_tokens,
+                        },
+                        "cost_usd": cost_tracker.total_cost_usd(),
+                    });
+                    println!("{}", out);
+                }
+                QueryOutcome::Error(e) => {
+                    let out = serde_json::json!({ "type": "error", "error": e.to_string() });
+                    eprintln!("{}", out);
+                    std::process::exit(1);
+                }
+                _ => {}
+            }
+        }
+        CliOutputFormat::Text => {
+            // Streaming text was already printed; add newline
+            println!();
+            if cli.verbose {
+                eprintln!(
+                    "\nTokens: {} in / {} out | Cost: ${:.4}",
+                    cost_tracker.input_tokens(),
+                    cost_tracker.output_tokens(),
+                    cost_tracker.total_cost_usd(),
+                );
+            }
+            match outcome {
+                QueryOutcome::Error(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+                QueryOutcome::BudgetExceeded { cost_usd, limit_usd } => {
+                    eprintln!(
+                        "Budget limit ${:.4} reached (spent ${:.4}). Stopping.",
+                        limit_usd, cost_usd
+                    );
+                    std::process::exit(2);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Interactive REPL mode
+// ---------------------------------------------------------------------------
+
+async fn run_interactive(
+    config: Config,
+    settings: cc_core::config::Settings,
+    client: Arc<cc_api::AnthropicClient>,
+    tools: Arc<Vec<Box<dyn cc_tools::Tool>>>,
+    tool_ctx: ToolContext,
+    query_config: cc_query::QueryConfig,
+    cost_tracker: Arc<CostTracker>,
+    resume_id: Option<String>,
+    bridge_config: Option<cc_bridge::BridgeConfig>,
+) -> anyhow::Result<()> {
+    use cc_commands::{execute_command, CommandContext, CommandResult};
+    use cc_bridge::{BridgeOutbound, TuiBridgeEvent};
+    use cc_query::{QueryEvent, QueryOutcome};
+    use cc_tui::{
+        bridge_state::BridgeConnectionState, notifications::NotificationKind,
+        render::render_app, restore_terminal, setup_terminal, App,
+    };
+    use crossterm::event::{self, Event, KeyCode};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let mut tool_ctx = tool_ctx;
+    let mut session = if let Some(ref id) = resume_id {
+        match cc_core::history::load_session(id).await {
+            Ok(session) => {
+                println!("Resumed session: {}", id);
+                if let Some(saved_dir) = session.working_dir.as_ref() {
+                    let saved_path = std::path::PathBuf::from(saved_dir);
+                    if saved_path.exists() {
+                        tool_ctx.working_dir = saved_path;
+                    }
+                }
+                tool_ctx.session_id = session.id.clone();
+                session
+            }
+            Err(e) => {
+                eprintln!("Warning: could not load session {}: {}", id, e);
+                let mut session =
+                    cc_core::history::ConversationSession::new(config.effective_model().to_string());
+                session.id = tool_ctx.session_id.clone();
+                session.working_dir = Some(tool_ctx.working_dir.display().to_string());
+                session
+            }
+        }
+    } else {
+        let mut session =
+            cc_core::history::ConversationSession::new(config.effective_model().to_string());
+        session.id = tool_ctx.session_id.clone();
+        session.working_dir = Some(tool_ctx.working_dir.display().to_string());
+        session
+    };
+    let initial_messages = session.messages.clone();
+    let base_query_config = query_config;
+    let mut live_config = config.clone();
+    if !session.model.is_empty() {
+        live_config.model = Some(session.model.clone());
+    }
+
+    // Set up terminal
+    let mut terminal = setup_terminal()?;
+    let mut app = App::new(live_config.clone(), cost_tracker.clone());
+    // Sync initial effort level (from --effort flag or /effort command) to TUI indicator.
+    if let Some(level) = base_query_config.effort_level {
+        use cc_tui::EffortLevel as TuiEL;
+        app.effort_level = match level {
+            cc_core::effort::EffortLevel::Low    => TuiEL::Low,
+            cc_core::effort::EffortLevel::Medium => TuiEL::Normal,
+            cc_core::effort::EffortLevel::High   => TuiEL::High,
+            cc_core::effort::EffortLevel::Max    => TuiEL::Max,
+        };
+    }
+    app.config.project_dir = Some(tool_ctx.working_dir.clone());
+    app.attach_turn_diff_state(tool_ctx.file_history.clone(), tool_ctx.current_turn.clone());
+    if let Some(manager) = tool_ctx.mcp_manager.clone() {
+        app.attach_mcp_manager(manager);
+    }
+    app.replace_messages(initial_messages.clone());
+
+    // Home directory warning: mirror TS feedConfigs.tsx warningText
+    let home_dir = dirs::home_dir();
+    if home_dir.as_deref() == Some(tool_ctx.working_dir.as_path()) {
+        app.home_dir_warning = true;
+    }
+
+    // Bypass permissions confirmation dialog: must be accepted before any work
+    // Mirror TS BypassPermissionsModeDialog.tsx startup gate
+    use cc_core::config::PermissionMode;
+    if live_config.permission_mode == PermissionMode::BypassPermissions {
+        app.bypass_permissions_dialog.show();
+    }
+
+    // Version-upgrade notice: record the current version for future comparisons.
+    // (Actual upgrade notice UI is handled by the release-notes slash command.)
+    {
+        let current_version = cc_core::constants::APP_VERSION.to_string();
+        if settings.last_seen_version.as_deref() != Some(&current_version) {
+            // Persist asynchronously to avoid blocking startup.
+            let version_clone = current_version.clone();
+            tokio::spawn(async move {
+                if let Ok(mut s) = cc_core::config::Settings::load().await {
+                    s.last_seen_version = Some(version_clone);
+                    let _ = s.save().await;
+                }
+            });
+        }
+    }
+
+    // CLAUDE_STATUS_COMMAND: optional external command whose stdout replaces the
+    // left-side status bar text. Polled every 500ms (debounced) in the main loop.
+    // The command is run in a background task; results flow through a channel.
+    let status_cmd_str = std::env::var("CLAUDE_STATUS_COMMAND").ok();
+    let (status_cmd_tx, mut status_cmd_rx) = mpsc::channel::<String>(4);
+    if let Some(ref cmd_str) = status_cmd_str {
+        let cmd_str = cmd_str.clone();
+        let tx = status_cmd_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                // Run via shell so pipes/redirects in the command string work.
+                let output = if cfg!(target_os = "windows") {
+                    tokio::process::Command::new("cmd")
+                        .args(["/C", &cmd_str])
+                        .output()
+                        .await
+                } else {
+                    tokio::process::Command::new("sh")
+                        .args(["-c", &cmd_str])
+                        .output()
+                        .await
+                };
+                if let Ok(out) = output {
+                    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let _ = tx.try_send(text);
+                }
+            }
+        });
+    }
+
+    // Bridge runtime channels — Some when bridge is configured and started.
+    //
+    // tui_rx:       TUI-facing events from the bridge worker (connect/disconnect/prompts)
+    // outbound_tx:  Forward query events to the bridge worker for upload to server
+    // bridge_cancel: CancellationToken to stop the bridge worker task
+    struct BridgeRuntime {
+        tui_rx: mpsc::Receiver<TuiBridgeEvent>,
+        outbound_tx: mpsc::Sender<BridgeOutbound>,
+        cancel: CancellationToken,
+    }
+
+    let mut bridge_runtime: Option<BridgeRuntime> = if let Some(cfg) = bridge_config {
+        let bridge_cancel = CancellationToken::new();
+        let (tui_tx, tui_rx) = mpsc::channel::<TuiBridgeEvent>(64);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<BridgeOutbound>(256);
+
+        // Update TUI state to "connecting" before the task starts.
+        app.bridge_state = BridgeConnectionState::Connecting;
+
+        let cancel_clone = bridge_cancel.clone();
+        tokio::spawn(async move {
+            if let Err(e) = cc_bridge::run_bridge_loop(cfg, tui_tx, outbound_rx, cancel_clone).await {
+                warn!("Bridge loop exited with error: {}", e);
+            }
+        });
+
+        Some(BridgeRuntime {
+            tui_rx,
+            outbound_tx,
+            cancel: bridge_cancel,
+        })
+    } else {
+        None
+    };
+
+    let mut messages = initial_messages;
+    let mut cmd_ctx = CommandContext {
+        config: live_config,
+        cost_tracker: cost_tracker.clone(),
+        messages: messages.clone(),
+        working_dir: tool_ctx.working_dir.clone(),
+        session_id: session.id.clone(),
+        session_title: session.title.clone(),
+        remote_session_url: session.remote_session_url.clone(),
+        mcp_manager: tool_ctx.mcp_manager.clone(),
+    };
+
+    // tools is already Arc<Vec<...>> — share it across spawned tasks without copying.
+    let mut tools_arc = tools;
+
+    // Current cancel token (replaced each turn)
+    let mut cancel: Option<CancellationToken> = None;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel::<QueryEvent>();
+    type MessagesArc = Arc<tokio::sync::Mutex<Vec<cc_core::types::Message>>>;
+    let mut current_query: Option<(tokio::task::JoinHandle<QueryOutcome>, MessagesArc)> = None;
+    // Active effort level (None = use model default / High).
+    // Tracks the user's /effort selection; flows into qcfg each turn.
+    let mut current_effort: Option<cc_core::effort::EffortLevel> = None;
+
+    'main: loop {
+        app.frame_count = app.frame_count.wrapping_add(1);
+
+        // Draw the UI
+        terminal.draw(|f| render_app(f, &app))?;
+
+        // Poll for crossterm events (keyboard/mouse) with short timeout
+        if crossterm::event::poll(Duration::from_millis(16))? {
+            let evt = event::read()?;
+            match evt {
+                Event::Key(key) => {
+                    // On Windows crossterm emits Press + Release for a single key.
+                    // Only process Press to avoid double-registering input.
+                    if key.kind != crossterm::event::KeyEventKind::Press {
+                        continue;
+                    }
+
+                    // Ctrl+C while streaming => cancel
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                    {
+                        if app.is_streaming {
+                            if let Some(ref ct) = cancel {
+                                ct.cancel();
+                            }
+                            app.is_streaming = false;
+                            app.status_message = Some("Cancelled.".to_string());
+                            continue;
+                        } else {
+                            break 'main;
+                        }
+                    }
+
+                    // Ctrl+D on empty input => quit
+                    if key.code == KeyCode::Char('d')
+                        && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)
+                        && app.prompt_input.is_empty()
+                    {
+                        break 'main;
+                    }
+
+                    // Enter => submit input
+                    if key.code == KeyCode::Enter && !app.is_streaming {
+                        // If a slash-command suggestion is active, accept it
+                        // and wait for the next Enter to actually submit.
+                        if !app.prompt_input.suggestions.is_empty()
+                            && app.prompt_input.suggestion_index.is_some()
+                            && app.prompt_input.text.starts_with('/')
+                        {
+                            app.prompt_input.accept_suggestion();
+                            continue;
+                        }
+
+                        let input = app.take_input();
+                        if input.is_empty() {
+                            continue;
+                        }
+
+                        // Check for slash command
+                        if input.starts_with('/') {
+                            let (cmd_name, cmd_args) =
+                                cc_tui::input::parse_slash_command(&input);
+                            let cmd_name = cmd_name.to_string();
+                            let cmd_args = cmd_args.to_string();
+
+                            // ── Step 1: TUI-layer intercept (overlays, toggles) ────────
+                            // Run first so we know whether a UI overlay opened, which
+                            // lets us suppress redundant CLI text output below.
+                            //
+                            // Skip TUI overlay for arg-bearing commands where the user
+                            // wants to SET state, not browse a picker:
+                            //   /model claude-haiku  → set model, don't open picker
+                            //   /theme dark          → set theme, don't open picker
+                            //   /resume <id>         → load session, don't open browser
+                            // Also skip TUI for /vim, /voice, /fast with explicit
+                            // on|off args so the blind-toggle doesn't misfire.
+                            let skip_tui_for_args = !cmd_args.is_empty()
+                                && matches!(
+                                    cmd_name.as_str(),
+                                    "model" | "theme" | "resume" | "session"
+                                        | "vim" | "vi" | "voice" | "fast" | "speed"
+                                );
+                            let handled_by_tui = if skip_tui_for_args {
+                                false
+                            } else {
+                                app.intercept_slash_command(&cmd_name)
+                            };
+
+                            // Sync effort level when TUI cycled the visual indicator
+                            // (no-args /effort → cycle Low→Med→High→Max→Low).
+                            if handled_by_tui && cmd_name == "effort" && cmd_args.is_empty() {
+                                current_effort = Some(match app.effort_level {
+                                    cc_tui::EffortLevel::Low =>
+                                        cc_core::effort::EffortLevel::Low,
+                                    cc_tui::EffortLevel::Normal =>
+                                        cc_core::effort::EffortLevel::Medium,
+                                    cc_tui::EffortLevel::High =>
+                                        cc_core::effort::EffortLevel::High,
+                                    cc_tui::EffortLevel::Max =>
+                                        cc_core::effort::EffortLevel::Max,
+                                });
+                            }
+
+                            // Honour exit/quit triggered by TUI intercept immediately.
+                            if app.should_quit {
+                                break 'main;
+                            }
+
+                            // ── Step 2: CLI-layer (real side effects) ──────────────────
+                            // Handles: config changes, session ops, file I/O, OAuth, etc.
+                            // Always runs — some commands need BOTH (e.g. /clear clears
+                            // app state via TUI AND the messages vec via CLI).
+                            cmd_ctx.messages = messages.clone();
+                            let cli_result = execute_command(&input, &mut cmd_ctx).await;
+                            // Start optimistically true; set false for Silent/None below.
+                            let mut handled_by_cli = cli_result.is_some();
+
+                            // Whether we need to fall through and submit a user message.
+                            let mut submit_user_msg: Option<String> = None;
+
+                            match cli_result {
+                                Some(CommandResult::Exit) => break 'main,
+                                Some(CommandResult::ClearConversation) => {
+                                    messages.clear();
+                                    app.replace_messages(Vec::new());
+                                    session.messages.clear();
+                                    session.updated_at = chrono::Utc::now();
+                                    app.status_message =
+                                        Some("Conversation cleared.".to_string());
+                                }
+                                Some(CommandResult::SetMessages(new_msgs)) => {
+                                    let removed =
+                                        messages.len().saturating_sub(new_msgs.len());
+                                    messages = new_msgs.clone();
+                                    app.replace_messages(new_msgs);
+                                    session.messages = messages.clone();
+                                    session.updated_at = chrono::Utc::now();
+                                    app.status_message = Some(format!(
+                                        "Rewound {} message{}.",
+                                        removed,
+                                        if removed == 1 { "" } else { "s" }
+                                    ));
+                                }
+                                Some(CommandResult::OpenRewindOverlay) => {
+                                    app.replace_messages(messages.clone());
+                                    app.open_rewind_flow();
+                                    app.status_message =
+                                        Some("Select a message to rewind to.".to_string());
+                                }
+                                Some(CommandResult::ResumeSession(resumed_session)) => {
+                                    session = resumed_session;
+                                    messages = session.messages.clone();
+                                    app.replace_messages(messages.clone());
+                                    cmd_ctx.config.model = Some(session.model.clone());
+                                    app.config.model = Some(session.model.clone());
+                                    tool_ctx.session_id = session.id.clone();
+                                    tool_ctx.file_history = Arc::new(ParkingMutex::new(
+                                        cc_core::file_history::FileHistory::new(),
+                                    ));
+                                    tool_ctx.current_turn = Arc::new(
+                                        std::sync::atomic::AtomicUsize::new(0),
+                                    );
+                                    cmd_ctx.session_id = session.id.clone();
+                                    cmd_ctx.session_title = session.title.clone();
+                                    if let Some(saved_dir) = session.working_dir.as_ref() {
+                                        let saved_path =
+                                            std::path::PathBuf::from(saved_dir);
+                                        if saved_path.exists() {
+                                            tool_ctx.working_dir = saved_path.clone();
+                                            cmd_ctx.working_dir = saved_path;
+                                        }
+                                    }
+                                    app.config.project_dir =
+                                        Some(tool_ctx.working_dir.clone());
+                                    app.attach_turn_diff_state(
+                                        tool_ctx.file_history.clone(),
+                                        tool_ctx.current_turn.clone(),
+                                    );
+                                    app.status_message = Some(format!(
+                                        "Resumed session {}.",
+                                        &session.id[..8]
+                                    ));
+                                }
+                                Some(CommandResult::RenameSession(title)) => {
+                                    session.title = Some(title.clone());
+                                    session.updated_at = chrono::Utc::now();
+                                    cmd_ctx.session_title = session.title.clone();
+                                    let _ =
+                                        cc_core::history::save_session(&session).await;
+                                    app.status_message = Some(format!(
+                                        "Session renamed to \"{}\".",
+                                        title
+                                    ));
+                                }
+                                Some(CommandResult::Message(msg)) => {
+                                    // Suppress text output when TUI already opened an
+                                    // overlay for this command (e.g. /stats opens dialog
+                                    // AND would push a text message — drop the text).
+                                    if !handled_by_tui {
+                                        app.push_message(
+                                            cc_core::types::Message::assistant(msg),
+                                        );
+                                    }
+                                }
+                                Some(CommandResult::ConfigChange(new_cfg)) => {
+                                    cmd_ctx.config = new_cfg.clone();
+                                    app.config = new_cfg.clone();
+                                    // Sync model name shown in the TUI header.
+                                    if let Some(ref model) = new_cfg.model {
+                                        app.model_name = model.clone();
+                                    }
+                                    // Sync fast_mode visual indicator.
+                                    app.fast_mode = new_cfg.model
+                                        .as_deref()
+                                        .map(|m| m.contains("haiku"))
+                                        .unwrap_or(false);
+                                    // Sync plan_mode visual indicator.
+                                    app.plan_mode = matches!(
+                                        new_cfg.permission_mode,
+                                        cc_core::config::PermissionMode::Plan
+                                    );
+                                    app.status_message =
+                                        Some("Configuration updated.".to_string());
+                                }
+                                Some(CommandResult::ConfigChangeMessage(new_cfg, msg)) => {
+                                    cmd_ctx.config = new_cfg.clone();
+                                    // Sync model name + fast_mode visual indicator.
+                                    if let Some(ref model) = new_cfg.model {
+                                        app.model_name = model.clone();
+                                        app.fast_mode = model.contains("haiku");
+                                    } else {
+                                        // model reset to None means fast mode off.
+                                        app.fast_mode = false;
+                                    }
+                                    app.config = new_cfg;
+                                    app.status_message = Some(msg);
+                                }
+                                Some(CommandResult::UserMessage(msg)) => {
+                                    // Queue a user-visible turn for the model.
+                                    submit_user_msg = Some(msg);
+                                }
+                                Some(CommandResult::StartOAuthFlow(with_claude_ai)) => {
+                                    cc_tui::restore_terminal(&mut terminal).ok();
+                                    match oauth_flow::run_oauth_login_flow(
+                                        with_claude_ai,
+                                    )
+                                    .await
+                                    {
+                                        Ok(_) => {
+                                            app.status_message =
+                                                Some("Login successful!".to_string());
+                                            eprintln!(
+                                                "\nLogin successful! Please restart \
+                                                 claude to use the new credentials."
+                                            );
+                                            break 'main;
+                                        }
+                                        Err(e) => {
+                                            eprintln!("\nLogin failed: {}", e);
+                                        }
+                                    }
+                                    terminal = cc_tui::setup_terminal()?;
+                                }
+                                Some(CommandResult::Error(e)) => {
+                                    app.status_message = Some(format!("Error: {}", e));
+                                }
+                                Some(CommandResult::Silent) | None => {
+                                    handled_by_cli = false;
+                                }
+                            }
+
+                            // Sync effort visual + API level when CLI handled
+                            // /effort with explicit args (/effort high).
+                            if handled_by_cli
+                                && cmd_name == "effort"
+                                && !cmd_args.is_empty()
+                            {
+                                if let Some(level) =
+                                    cc_core::effort::EffortLevel::from_str(&cmd_args)
+                                {
+                                    current_effort = Some(level);
+                                    app.effort_level = match level {
+                                        cc_core::effort::EffortLevel::Low =>
+                                            cc_tui::EffortLevel::Low,
+                                        cc_core::effort::EffortLevel::Medium =>
+                                            cc_tui::EffortLevel::Normal,
+                                        cc_core::effort::EffortLevel::High =>
+                                            cc_tui::EffortLevel::High,
+                                        cc_core::effort::EffortLevel::Max =>
+                                            cc_tui::EffortLevel::Max,
+                                    };
+                                    app.status_message = Some(format!(
+                                        "Effort: {} {}",
+                                        app.effort_level.symbol(),
+                                        app.effort_level.label(),
+                                    ));
+                                }
+                            }
+
+                            // Sync vim mode when CLI handled /vim with explicit args.
+                            if handled_by_cli
+                                && matches!(cmd_name.as_str(), "vim" | "vi")
+                                && !cmd_args.is_empty()
+                            {
+                                app.prompt_input.vim_enabled =
+                                    matches!(cmd_args.trim(), "on" | "vim");
+                            }
+
+                            if !handled_by_cli && !handled_by_tui {
+                                app.status_message = Some(format!(
+                                    "Unknown command: /{}",
+                                    cmd_name
+                                ));
+                            }
+
+                            // If a UserMessage was queued (e.g. /compact), submit it.
+                            if let Some(msg) = submit_user_msg {
+                                messages.push(cc_core::types::Message::user(msg.clone()));
+                                app.push_message(cc_core::types::Message::user(msg));
+                                // Fall through to the send path below.
+                            } else {
+                                continue;
+                            }
+                        }
+
+                        // Fire UserPromptSubmit hook (non-blocking)
+                        if !config.hooks.is_empty() {
+                            let hook_ctx = cc_core::hooks::HookContext {
+                                event: "UserPromptSubmit".to_string(),
+                                tool_name: None,
+                                tool_input: None,
+                                tool_output: Some(input.clone()),
+                                is_error: None,
+                                session_id: Some(tool_ctx.session_id.clone()),
+                            };
+                            cc_core::hooks::run_hooks(
+                                &config.hooks,
+                                cc_core::config::HookEvent::UserPromptSubmit,
+                                &hook_ctx,
+                                &tool_ctx.working_dir,
+                            )
+                            .await;
+                        }
+
+                        // Regular user message (with optional image attachments)
+                        let pending_imgs = app.prompt_input.clear_images();
+                        let user_msg = if pending_imgs.is_empty() {
+                            cc_core::types::Message::user(input.clone())
+                        } else {
+                            let mut blocks: Vec<cc_core::types::ContentBlock> = pending_imgs
+                                .iter()
+                                .filter_map(|img| {
+                                    cc_tui::image_paste::encode_image_base64(&img.path)
+                                        .map(|b64| cc_core::types::ContentBlock::Image {
+                                            source: cc_core::types::ImageSource {
+                                                source_type: "base64".to_string(),
+                                                media_type: Some("image/png".to_string()),
+                                                data: Some(b64),
+                                                url: None,
+                                            },
+                                        })
+                                })
+                                .collect();
+                            blocks.push(cc_core::types::ContentBlock::Text { text: input.clone() });
+                            cc_core::types::Message::user_blocks(blocks)
+                        };
+                        messages.push(user_msg.clone());
+                        app.push_message(user_msg);
+                        session.messages = messages.clone();
+                        session.updated_at = chrono::Utc::now();
+
+                        // Start async query
+                        app.is_streaming = true;
+                        app.streaming_text.clear();
+
+                        let ct = CancellationToken::new();
+                        cancel = Some(ct.clone());
+
+                        // Use Arc<Mutex> so the task can write updated messages back
+                        let msgs_arc = Arc::new(tokio::sync::Mutex::new(messages.clone()));
+                        let msgs_arc_clone = msgs_arc.clone();
+
+                        // Share the Arc so the spawned task can access all tools (incl. MCP).
+                        let tools_arc_clone = tools_arc.clone();
+                        let ctx_clone = tool_ctx.clone();
+                        let mut qcfg = base_query_config.clone();
+                        qcfg.model = cmd_ctx.config.effective_model().to_string();
+                        qcfg.max_tokens = cmd_ctx.config.effective_max_tokens();
+                        qcfg.append_system_prompt = cmd_ctx.config.append_system_prompt.clone();
+                        qcfg.system_prompt = base_query_config.system_prompt.clone();
+                        qcfg.output_style = cmd_ctx.config.effective_output_style();
+                        qcfg.output_style_prompt = cmd_ctx.config.resolve_output_style_prompt();
+                        qcfg.working_directory = Some(tool_ctx.working_dir.display().to_string());
+                        // Apply active effort level (set via /effort command).
+                        if let Some(level) = current_effort {
+                            qcfg.effort_level = Some(level);
+                        }
+                        let tracker = cost_tracker.clone();
+                        let tx = event_tx.clone();
+                        let client_clone = client.clone();
+
+                        let handle = tokio::spawn(async move {
+                            let mut msgs = msgs_arc_clone.lock().await.clone();
+                            let outcome = cc_query::run_query_loop(
+                                client_clone.as_ref(),
+                                &mut msgs,
+                                tools_arc_clone.as_slice(),
+                                &ctx_clone,
+                                &qcfg,
+                                tracker,
+                                Some(tx),
+                                ct,
+                                None,
+                            )
+                            .await;
+                            // Write updated messages (with tool calls + assistant response) back
+                            *msgs_arc_clone.lock().await = msgs;
+                            outcome
+                        });
+
+                        // Store the Arc so we can read messages after task completes
+                        current_query = Some((handle, msgs_arc));
+                        continue;
+                    }
+
+                    app.handle_key_event(key);
+                    if !app.is_streaming && app.messages.len() < messages.len() {
+                        messages = app.messages.clone();
+                        session.messages = messages.clone();
+                        session.updated_at = chrono::Utc::now();
+                    }
+                }
+                Event::Resize(_, _) => {
+                    // Terminal resize - will be handled on next draw
+                }
+                _ => {}
+            }
+        }
+
+        // Drain query events — also forward relevant ones to the bridge as outbound.
+        while let Ok(evt) = event_rx.try_recv() {
+            // Forward to bridge before consuming (clone only what we need).
+            if let Some(ref runtime) = bridge_runtime {
+                let outbound: Option<BridgeOutbound> = match &evt {
+                    QueryEvent::Stream(cc_api::StreamEvent::ContentBlockDelta {
+                        delta: cc_api::streaming::ContentDelta::TextDelta { text },
+                        index,
+                        ..
+                    }) => Some(BridgeOutbound::TextDelta {
+                        delta: text.clone(),
+                        message_id: format!("msg-{}", index),
+                    }),
+                    QueryEvent::ToolStart { tool_name, tool_id, input_json } => {
+                        Some(BridgeOutbound::ToolStart {
+                            id: tool_id.clone(),
+                            name: tool_name.clone(),
+                            input_preview: Some(input_json.clone()),
+                        })
+                    }
+                    QueryEvent::ToolEnd { tool_id, result, is_error, .. } => {
+                        Some(BridgeOutbound::ToolEnd {
+                            id: tool_id.clone(),
+                            output: result.clone(),
+                            is_error: *is_error,
+                        })
+                    }
+                    QueryEvent::TurnComplete { stop_reason, turn, .. } => {
+                        Some(BridgeOutbound::TurnComplete {
+                            message_id: format!("turn-{}", turn),
+                            stop_reason: stop_reason.clone(),
+                        })
+                    }
+                    QueryEvent::Error(msg) => Some(BridgeOutbound::Error {
+                        message: msg.clone(),
+                    }),
+                    _ => None,
+                };
+                if let Some(ob) = outbound {
+                    let _ = runtime.outbound_tx.try_send(ob);
+                }
+            }
+            app.handle_query_event(evt);
+        }
+
+        // Drain TUI-facing bridge events.
+        let mut disconnect_bridge = false;
+        if let Some(runtime) = bridge_runtime.as_mut() {
+            loop {
+                match runtime.tui_rx.try_recv() {
+                    Ok(TuiBridgeEvent::Connected { session_url, session_id: _ }) => {
+                        let short = if session_url.len() > 60 {
+                            format!("{}…", &session_url[..60])
+                        } else {
+                            session_url.clone()
+                        };
+                        app.bridge_state = BridgeConnectionState::Connected {
+                            session_url: session_url.clone(),
+                            peer_count: 0,
+                        };
+                        app.remote_session_url = Some(session_url.clone());
+                        cmd_ctx.remote_session_url = Some(session_url.clone());
+                        app.notifications.push(
+                            NotificationKind::Success,
+                            format!("Remote control active: {}", short),
+                            Some(5),
+                        );
+                        // Persist the session URL into the saved session record.
+                        session.remote_session_url = Some(session_url.clone());
+                        session.updated_at = chrono::Utc::now();
+                        let _ = cc_core::history::save_session(&session).await;
+                    }
+                    Ok(TuiBridgeEvent::Disconnected { reason }) => {
+                        app.bridge_state = BridgeConnectionState::Disconnected;
+                        app.remote_session_url = None;
+                        cmd_ctx.remote_session_url = None;
+                        if let Some(r) = reason {
+                            app.notifications.push(
+                                NotificationKind::Warning,
+                                format!("Bridge disconnected: {}", r),
+                                Some(5),
+                            );
+                        }
+                        disconnect_bridge = true;
+                        break;
+                    }
+                    Ok(TuiBridgeEvent::Reconnecting { attempt }) => {
+                        app.bridge_state = BridgeConnectionState::Reconnecting { attempt };
+                    }
+                    Ok(TuiBridgeEvent::InboundPrompt { content, .. }) => {
+                        // Inject the remote prompt as if the user typed it, then
+                        // trigger submission automatically.
+                        app.set_prompt_text(content.clone());
+                        // Push as a user message and fire a query immediately.
+                        messages.push(cc_core::types::Message::user(content.clone()));
+                        app.push_message(cc_core::types::Message::user(content.clone()));
+                        session.messages = messages.clone();
+                        session.updated_at = chrono::Utc::now();
+                        app.is_streaming = true;
+                        app.streaming_text.clear();
+                        let ct = CancellationToken::new();
+                        cancel = Some(ct.clone());
+                        let msgs_arc = Arc::new(tokio::sync::Mutex::new(messages.clone()));
+                        let msgs_arc_clone = msgs_arc.clone();
+                        let tools_arc_clone = tools_arc.clone();
+                        let ctx_clone = tool_ctx.clone();
+                        let mut qcfg = base_query_config.clone();
+                        qcfg.model = cmd_ctx.config.effective_model().to_string();
+                        qcfg.max_tokens = cmd_ctx.config.effective_max_tokens();
+                        let tracker = cost_tracker.clone();
+                        let tx = event_tx.clone();
+                        let client_clone = client.clone();
+                        let handle = tokio::spawn(async move {
+                            let mut msgs = msgs_arc_clone.lock().await.clone();
+                            let outcome = cc_query::run_query_loop(
+                                client_clone.as_ref(),
+                                &mut msgs,
+                                tools_arc_clone.as_slice(),
+                                &ctx_clone,
+                                &qcfg,
+                                tracker,
+                                Some(tx),
+                                ct,
+                                None,
+                            )
+                            .await;
+                            *msgs_arc_clone.lock().await = msgs;
+                            outcome
+                        });
+                        current_query = Some((handle, msgs_arc));
+                    }
+                    Ok(TuiBridgeEvent::Cancelled) => {
+                        if app.is_streaming {
+                            if let Some(ref ct) = cancel {
+                                ct.cancel();
+                            }
+                            app.is_streaming = false;
+                            app.status_message =
+                                Some("Cancelled by remote control.".to_string());
+                        }
+                    }
+                    Ok(TuiBridgeEvent::PermissionResponse { tool_use_id, response }) => {
+                        // Resolve a pending permission dialog if IDs match.
+                        if let Some(ref pr) = app.permission_request {
+                            if pr.tool_use_id == tool_use_id {
+                                use cc_bridge::PermissionResponseKind;
+                                let _allow = matches!(
+                                    response,
+                                    PermissionResponseKind::Allow | PermissionResponseKind::AllowSession
+                                );
+                                app.permission_request = None;
+                            }
+                        }
+                    }
+                    Ok(TuiBridgeEvent::SessionNameUpdate { title }) => {
+                        session.title = Some(title.clone());
+                        session.updated_at = chrono::Utc::now();
+                        cmd_ctx.session_title = Some(title.clone());
+                        app.session_title = Some(title);
+                        let _ = cc_core::history::save_session(&session).await;
+                    }
+                    Ok(TuiBridgeEvent::Error(msg)) => {
+                        app.bridge_state = BridgeConnectionState::Failed {
+                            reason: msg.clone(),
+                        };
+                        app.notifications.push(
+                            NotificationKind::Warning,
+                            format!("Bridge error: {}", msg),
+                            Some(5),
+                        );
+                        disconnect_bridge = true;
+                        break;
+                    }
+                    Ok(TuiBridgeEvent::Ping) => {
+                        // No TUI action needed; pong is handled inside run_bridge_loop.
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        app.bridge_state = BridgeConnectionState::Disconnected;
+                        app.remote_session_url = None;
+                        cmd_ctx.remote_session_url = None;
+                        app.notifications.push(
+                            NotificationKind::Warning,
+                            "Remote control connection lost.".to_string(),
+                            Some(5),
+                        );
+                        disconnect_bridge = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnect_bridge {
+            bridge_runtime = None;
+        }
+
+        // Drain CLAUDE_STATUS_COMMAND results (most recent wins)
+        if status_cmd_str.is_some() {
+            loop {
+                match status_cmd_rx.try_recv() {
+                    Ok(text) => {
+                        app.status_line_override = if text.is_empty() { None } else { Some(text) };
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        // Check if query task is done; sync messages from the task
+        let task_finished = current_query
+            .as_ref()
+            .map(|(h, _)| h.is_finished())
+            .unwrap_or(false);
+
+        if task_finished {
+            if let Some((handle, msgs_arc)) = current_query.take() {
+                // Get the outcome (ignore errors for now)
+                let _ = handle.await;
+                // Sync the updated conversation back to our local vector
+                messages = msgs_arc.lock().await.clone();
+                session.messages = messages.clone();
+                session.updated_at = chrono::Utc::now();
+                session.model = cmd_ctx.config.effective_model().to_string();
+                session.working_dir = Some(tool_ctx.working_dir.display().to_string());
+                app.is_streaming = false;
+                app.status_message = None;
+
+                // Save session
+                let _ = cc_core::history::save_session(&session).await;
+            }
+        }
+
+        if !app.is_streaming && current_query.is_none() && app.take_pending_mcp_reconnect() {
+            let new_mcp_manager = connect_mcp_manager_arc(&cmd_ctx.config).await;
+            tool_ctx.mcp_manager = new_mcp_manager.clone();
+            app.mcp_manager = new_mcp_manager.clone();
+            tools_arc = build_tools_with_mcp(new_mcp_manager.clone());
+            if app.mcp_view.open {
+                app.refresh_mcp_view();
+            }
+
+            let connected = new_mcp_manager
+                .as_ref()
+                .map(|manager| manager.server_count())
+                .unwrap_or(0);
+            app.status_message = Some(if cmd_ctx.config.mcp_servers.is_empty() {
+                "No MCP servers configured.".to_string()
+            } else {
+                format!(
+                    "Reconnected MCP runtime ({} connected server{}).",
+                    connected,
+                    if connected == 1 { "" } else { "s" }
+                )
+            });
+        }
+
+        if app.should_quit {
+            break 'main;
+        }
+    }
+
+    if let Some(runtime) = bridge_runtime.take() {
+        runtime.cancel.cancel();
+    }
+    restore_terminal(&mut terminal)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `claude auth` subcommand handler
+// ---------------------------------------------------------------------------
+// Mirrors TypeScript cli.tsx `if (args[0] === 'auth') { ... }` fast-path.
+// Called before Cli::parse() so it doesn't conflict with positional `prompt`.
+//
+// Usage:
+//   claude auth login [--console]   — OAuth PKCE login (claude.ai by default)
+//   claude auth logout              — Clear stored credentials
+//   claude auth status [--json]     — Show authentication status
+
+async fn handle_auth_command(args: &[String]) -> anyhow::Result<()> {
+    match args.first().map(|s| s.as_str()) {
+        Some("login") => {
+            // --console flag selects the Console OAuth flow (creates an API key)
+            // Default (no flag) uses the Claude.ai flow (Bearer token)
+            let login_with_claude_ai = !args.iter().any(|a| a == "--console");
+            println!("Starting authentication...");
+            match oauth_flow::run_oauth_login_flow(login_with_claude_ai).await {
+                Ok(result) => {
+                    println!("Successfully logged in!");
+                    if let Some(email) = &result.tokens.email {
+                        println!("  Account: {}", email);
+                    }
+                    if result.use_bearer_auth {
+                        println!("  Auth method: claude.ai");
+                    } else {
+                        println!("  Auth method: console (API key)");
+                    }
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    eprintln!("Login failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+
+        Some("logout") => {
+            auth_logout().await;
+        }
+
+        Some("status") => {
+            let json_output = args.iter().any(|a| a == "--json");
+            auth_status(json_output).await;
+        }
+
+        Some(unknown) => {
+            eprintln!("Unknown auth subcommand: '{}'", unknown);
+            eprintln!();
+            eprintln!("Usage: claude auth <subcommand>");
+            eprintln!("  login [--console]   Authenticate (claude.ai by default; --console for API key)");
+            eprintln!("  logout              Remove stored credentials");
+            eprintln!("  status [--json]     Show authentication status");
+            std::process::exit(1);
+        }
+
+        None => {
+            eprintln!("Usage: claude auth <login|logout|status>");
+            eprintln!("  login [--console]   Authenticate with Anthropic");
+            eprintln!("  logout              Remove stored credentials");
+            eprintln!("  status [--json]     Show authentication status");
+            std::process::exit(1);
+        }
+    }
+
+    Ok(())
+}
+
+/// Print current auth status, then exit with code 0 (logged in) or 1 (not logged in).
+async fn auth_status(json_output: bool) {
+    // Gather auth state
+    let env_api_key = std::env::var("ANTHROPIC_API_KEY").ok().filter(|k| !k.is_empty());
+    let settings = Settings::load().await.unwrap_or_default();
+    let settings_api_key = settings.config.api_key.clone().filter(|k| !k.is_empty());
+    let oauth_tokens = cc_core::oauth::OAuthTokens::load().await;
+    let api_provider = "Anthropic";
+    let api_key_source = if env_api_key.is_some() {
+        Some("ANTHROPIC_API_KEY".to_string())
+    } else if settings_api_key.is_some() {
+        Some("settings".to_string())
+    } else if oauth_tokens
+        .as_ref()
+        .is_some_and(|tokens| !tokens.uses_bearer_auth() && tokens.api_key.is_some())
+    {
+        Some("/login managed key".to_string())
+    } else {
+        None
+    };
+    let token_source = oauth_tokens.as_ref().map(|tokens| {
+        if tokens.uses_bearer_auth() {
+            "claude.ai".to_string()
+        } else {
+            "console_oauth".to_string()
+        }
+    });
+    let login_method = oauth_tokens
+        .as_ref()
+        .and_then(|tokens| subscription_label(tokens.subscription_type.as_deref()))
+        .or_else(|| {
+            oauth_tokens.as_ref().map(|tokens| {
+                if tokens.uses_bearer_auth() {
+                    "Claude.ai Account".to_string()
+                } else {
+                    "Console Account".to_string()
+                }
+            })
+        })
+        .or_else(|| api_key_source.as_ref().map(|_| "API Key".to_string()));
+    let billing_mode = oauth_tokens.as_ref().map_or_else(
+        || {
+            if api_key_source.is_some() {
+                "API".to_string()
+            } else {
+                "None".to_string()
+            }
+        },
+        |tokens| {
+            if tokens.uses_bearer_auth() {
+                "Subscription".to_string()
+            } else {
+                "API".to_string()
+            }
+        },
+    );
+
+    // Determine auth method (mirrors TypeScript authStatus())
+    let (auth_method, logged_in) = if let Some(ref tokens) = oauth_tokens {
+        let uses_bearer = tokens.uses_bearer_auth();
+        let method = if uses_bearer { "claude.ai" } else { "oauth_token" };
+        (method.to_string(), true)
+    } else if env_api_key.is_some() {
+        ("api_key".to_string(), true)
+    } else if settings_api_key.is_some() {
+        ("api_key".to_string(), true)
+    } else {
+        ("none".to_string(), false)
+    };
+
+    if json_output {
+        // JSON output (used by SDK + scripts)
+        let mut obj = serde_json::json!({
+            "loggedIn": logged_in,
+            "authMethod": auth_method,
+            "apiProvider": api_provider,
+            "billing": billing_mode,
+        });
+
+        // Include API key source if known
+        if let Some(ref source) = api_key_source {
+            obj["apiKeySource"] = serde_json::Value::String(source.clone());
+        }
+        if let Some(ref source) = token_source {
+            obj["tokenSource"] = serde_json::Value::String(source.clone());
+        }
+        if let Some(ref method) = login_method {
+            obj["loginMethod"] = serde_json::Value::String(method.clone());
+        }
+
+        if let Some(ref tokens) = oauth_tokens {
+            obj["email"] = json_null_or_string(&tokens.email);
+            obj["orgId"] = json_null_or_string(&tokens.organization_uuid);
+            obj["subscriptionType"] = json_null_or_string(&tokens.subscription_type);
+        }
+
+        println!("{}", serde_json::to_string_pretty(&obj).unwrap_or_default());
+    } else {
+        // Human-readable text output
+        if !logged_in {
+            println!("Not logged in. Run `claude auth login` to authenticate.");
+        } else {
+            println!("Logged in.");
+            println!("  API provider: {}", api_provider);
+            println!("  Billing: {}", billing_mode);
+            if let Some(ref method) = login_method {
+                println!("  Login method: {}", method);
+            }
+            if let Some(ref source) = token_source {
+                println!("  Auth token: {}", source);
+            }
+            if let Some(ref source) = api_key_source {
+                println!("  API key: {}", source);
+            }
+            match auth_method.as_str() {
+                "claude.ai" | "oauth_token" => {
+                    if let Some(ref tokens) = oauth_tokens {
+                        if let Some(ref email) = tokens.email {
+                            println!("  Email: {}", email);
+                        }
+                        if let Some(ref org) = tokens.organization_uuid {
+                            println!("  Organization ID: {}", org);
+                        } else {
+                            println!("  Organization ID: unavailable");
+                        }
+                        if let Some(ref sub) = tokens.subscription_type {
+                            println!("  Subscription: {}", sub);
+                        }
+                    }
+                }
+                "api_key" => {
+                    println!("  Organization ID: unavailable for direct API key auth");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    std::process::exit(if logged_in { 0 } else { 1 });
+}
+
+/// Clear all stored credentials and exit.
+async fn auth_logout() {
+    let mut had_error = false;
+
+    // Clear OAuth tokens
+    if let Err(e) = cc_core::oauth::OAuthTokens::clear().await {
+        eprintln!("Warning: failed to clear OAuth tokens: {}", e);
+        had_error = true;
+    }
+
+    // Also clear any API key stored in settings.json
+    match Settings::load().await {
+        Ok(mut settings) => {
+            if settings.config.api_key.is_some() {
+                settings.config.api_key = None;
+                if let Err(e) = settings.save().await {
+                    eprintln!("Warning: failed to update settings.json: {}", e);
+                    had_error = true;
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("Warning: failed to load settings.json: {}", e);
+        }
+    }
+
+    if had_error {
+        eprintln!("Logout completed with warnings.");
+        std::process::exit(1);
+    } else {
+        println!("Successfully logged out from your Anthropic account.");
+        std::process::exit(0);
+    }
+}
+
+/// Helper: convert `Option<String>` to a JSON string or null.
+fn subscription_label(subscription_type: Option<&str>) -> Option<String> {
+    match subscription_type? {
+        "enterprise" => Some("Claude Enterprise Account".to_string()),
+        "team" => Some("Claude Team Account".to_string()),
+        "max" => Some("Claude Max Account".to_string()),
+        "pro" => Some("Claude Pro Account".to_string()),
+        other if !other.is_empty() => Some(format!("{} Account", other)),
+        _ => None,
+    }
+}
+
+/// Helper: convert `Option<String>` to a JSON string or null.
+fn json_null_or_string(opt: &Option<String>) -> serde_json::Value {
+    match opt {
+        Some(s) => serde_json::Value::String(s.clone()),
+        None => serde_json::Value::Null,
+    }
+}
+
